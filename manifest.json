@@ -11,7 +11,7 @@
   "requirements": [
     "aiohttp>=3.8.0"
   ],
-  "documentation": "https://github.com/andychao2024/music-assistant-providers",
+  "documentation": "https://github.com/hjy1728/mass-lxmusic-provider",
   "multi_instance": true,
   "has_setup_flow": true,
   "version": "1.6.1"
