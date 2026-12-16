@@ -1338,6 +1338,48 @@ class LxMusicProvider(MusicProvider):
                         if track:
                             await self._maybe_fetch_lyrics(track, item)
                             return track
+        # Last resort for a queued item whose cache was cleared by a restart:
+        # rebuild a minimal Track from the id alone. lxserver's lyric endpoint
+        # accepts a bare songmid and its first timed line carries "title-artist",
+        # so use that when available. Playback only needs source + songmid.
+        name = song_id
+        singer = "Unknown Artist"
+        lrc: str | None = None
+        try:
+            lrc = await self._fetch_lyrics(prov_track_id)
+            if lrc:
+                for line in lrc.splitlines():
+                    match = re.match(r"^\[\d{1,2}:\d{2}(?:\.\d+)?\](.*)$", line)
+                    if not match or not match.group(1).strip():
+                        continue
+                    first_line = match.group(1).strip()
+                    if "-" in first_line:
+                        title, artist = first_line.split("-", 1)
+                        name = title.strip() or song_id
+                        singer = artist.strip() or singer
+                    else:
+                        name = first_line
+                    break
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug("lxmusic: lyric-based track fallback failed %s: %s", prov_track_id, err)
+        LOGGER.warning(
+            "lxmusic: rebuilt minimal track from id %s as %r / %r (cold cache)",
+            prov_track_id, name, singer,
+        )
+        fallback_raw: dict[str, Any] = {
+            "source": source,
+            "songmid": song_id,
+            "name": name,
+            "singer": singer,
+        }
+        track = await self._parse_track(fallback_raw, source)
+        if track:
+            if lrc:
+                if not hasattr(self, "_lyrics_cache"):
+                    self._lyrics_cache = {}
+                self._lyrics_cache[prov_track_id] = lrc
+                self._set_track_lrc(track, lrc)
+            return track
         raise FileNotFoundError(f"Track not found: {prov_track_id}")
 
     async def get_album(self, prov_album_id: str) -> Album:
