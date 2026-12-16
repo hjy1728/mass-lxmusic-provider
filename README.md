@@ -1,4 +1,4 @@
-# fix: 兼容 MA 2.10.x LX Music 插件 v1.5.2 — 浏览排行榜/广场歌单、自动导入收藏，并过滤版权提示音
+# fix: 兼容 MA 2.10.x LX Music 插件 v1.6.1 — 浏览排行榜/广场歌单、自动导入收藏，并过滤版权提示音
 # LX Music Provider for Music Assistant
 
 将 [LX Music（洛雪音乐）](https://github.com/xcq0607/lxserver) 的 Docker 服务端作为
