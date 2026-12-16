@@ -5,6 +5,7 @@
   "name": "LX Music Server",
   "description": "Stream music from a self-hosted LX Music server (lxserver): cross-source search, lyrics, leaderboards, playlists and daily picks.",
   "codeowners": [
+    "@hjy1728",
     "@andychao2024"
   ],
   "requirements": [
