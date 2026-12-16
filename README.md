@@ -1,4 +1,4 @@
-# fix: 兼容MA 2.10.x Lxmusic 洛雪插件 v1.2.0 浏览支持查看排行榜和广场歌单，自动导入收藏和自建歌单
+# fix: 兼容 MA 2.10.x LX Music 插件 v1.5.2 — 浏览排行榜/广场歌单、自动导入收藏，并过滤版权提示音
 # LX Music Provider for Music Assistant
 
 将 [LX Music（洛雪音乐）](https://github.com/xcq0607/lxserver) 的 Docker 服务端作为
@@ -68,6 +68,13 @@ docker restart music_assistant
 - 歌单曲目采用分页返回，与 MA 的 `playlists.tracks()` 分页协议对齐，可正确加载上千首的大歌单。
 - 播放链接获取失败时，会自动尝试其它音源 / 音质回退。
 - 服务端地址、用户名、密码均为本地配置项，根据用户自己的本地配置填写。
+
+## 私有音源与版权提示音排查
+
+- 插件配置里的「用户名 / 密码」是 **lxserver 前台账号**，不是 MA / NAS 的登录账号。私有音源（后台带 `admin` 标记的自定义音源）需要 `x-user-name` 与 `x-user-token` 同时匹配才会参与解析；插件已在所有 lxserver 请求中统一携带该 Header。
+- 部分自定义音源会对某些曲目/音质返回一段「免费听歌」版权提示语音，而不是歌曲本身。它的特征通常是 URL 含 `/lx/resource/`、体积仅几十 KB，但曲目元数据显示时长为数分钟。这类文件本身是合法音频，仅靠 `Content-Type` 无法区分。
+- 插件现在会在播放前校验链接体积：命中提示音特征时记录一条 `copyright prompt audio` 警告，并自动跳到下一音质（例如从 `flac` 回退到 `320k`）。如果所有音质都返回提示音，需要检查 lxserver 中该平台/该曲目的自定义音源配置。
+- 临时把 MA 的 `LOG_LEVEL` 调为 `debug` 后重启，可在日志中看到 `playback identity`（只记录用户名和 token 是否存在，不记录密码）以及 `playback url raw response`，用于确认身份和音源解析结果。
 
 ## 目录结构
 

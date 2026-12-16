@@ -807,6 +807,12 @@ class LxMusicProvider(MusicProvider):
     ) -> Any:
         """Perform an HTTP request against the LX Music server."""
         headers: dict[str, str] = {}
+        # Private/admin custom sources are matched by x-user-name together with
+        # the x-user-token identity. Send it on every API call, not just on the
+        # playback URL call, so search and browsing see the same custom sources
+        # as the LX web player. The login endpoint is the only exception.
+        if path != "/api/user/login":
+            headers["x-user-name"] = self._username
         if use_auth and self._token:
             headers["x-user-token"] = self._token
         if extra_headers:
@@ -2545,6 +2551,9 @@ class LxMusicProvider(MusicProvider):
             "lxmusic: fetching playback url item_id=%s source=%s song_id=%s name=%r singer=%r interval=%r sources_to_try=%s",
             item_id, source, song_id, item_name, singer_name, item_interval, sources_to_try,
         )
+        # Used to reject "free listening" prompt audio: those files are only a
+        # few tens of KB while the metadata advertises a multi-minute song.
+        expected_seconds = self._parse_duration(str(item_interval)) if item_interval else 0
 
         for src in sources_to_try:
             if not src or src in tried:
@@ -2598,25 +2607,36 @@ class LxMusicProvider(MusicProvider):
                         src, quality,
                         {k: v for k, v in song_info.items() if k in ("source", "songmid", "name", "singer")},
                     )
-                    # Private custom sources are only considered when the request
-                    # carries a valid x-user-name header that also passes the
-                    # x-user-token check; otherwise only public sources match and
-                    # the server reports no custom source for this platform.
-                    # The username comes from the header, not the body.
+                    # x-user-name is added by _request on every call; log it here
+                    # so a private-source mismatch is visible without exposing
+                    # the password or the token.
+                    LOGGER.debug(
+                        "lxmusic: playback identity x-user-name=%r token_present=%s source=%s quality=%s",
+                        self._username, bool(self._token), src, quality,
+                    )
                     result = await self._request(
                         "POST",
                         "/api/music/url",
                         data=payload,
                         timeout=20,
-                        extra_headers={"x-user-name": self._username},
                     )
                     LOGGER.debug("lxmusic: playback url raw response source=%s quality=%s result=%s", src, quality, result)
                     url = self._extract_url(result)
                     if url:
-                        # Health check: a blocked gateway answers 200 with an
-                        # empty body, which is not playable.
-                        if not await self._check_url_playable(url):
+                        playable, content_length = await self._check_url_playable(url)
+                        if not playable:
                             last_err = f"{src}/{quality}: url not playable (dead gateway?) {url[:60]}"
+                            LOGGER.warning("lxmusic: %s", last_err)
+                            continue
+                        # Some custom sources answer a "free listening" voice
+                        # prompt instead of the song for the first quality tier.
+                        # It is a valid audio file, so the HEAD check above alone
+                        # cannot catch it. Skip it and let the next quality try.
+                        if self._is_copyright_prompt(url, content_length, expected_seconds):
+                            last_err = (
+                                f"{src}/{quality}: copyright prompt audio "
+                                f"url={url[:80]} length={content_length}"
+                            )
                             LOGGER.warning("lxmusic: %s", last_err)
                             continue
                         # Determine content_type from the server response rather
@@ -2882,6 +2902,7 @@ class LxMusicProvider(MusicProvider):
         validation errors such as missing listId diagnosable.
         """
         headers: dict[str, str] = {}
+        headers["x-user-name"] = self._username
         if self._token:
             headers["x-user-token"] = self._token
         url = f"{self._server_url}{path}"
@@ -5080,7 +5101,7 @@ class LxMusicProvider(MusicProvider):
         self._songmid_resolve_cache[cache_key] = None
         return None
 
-    async def _check_url_playable(self, url: str) -> bool:
+    async def _check_url_playable(self, url: str) -> tuple[bool, int | None]:
         """Check with a HEAD request whether a URL really serves audio.
 
         Some gateway proxies answer 200 with an empty body when they are
@@ -5089,14 +5110,15 @@ class LxMusicProvider(MusicProvider):
         found when processing input", so the client checks the content type and
         rejects non-audio URLs.
 
-        True: playable, the content type is audio, video or a playlist.
-        False: not playable, e.g. an html body or a dead gateway.
+        Returns ``(playable, content_length)``. The length is used by the caller
+        to reject the short "free listening" prompt audio that custom sources
+        sometimes return instead of the song.
 
         Known-dead gateway hosts are rejected outright, without a request, so
         that other fallbacks get a chance instead of waiting on a HEAD.
         """
         if not url or not url.startswith("http"):
-            return False
+            return False, None
         # Hosts known to answer 200 with an empty body or a bot-block code are
         # skipped outright, since even a HEAD gives no usable signal.
         bad_hosts = ("metingapi.nanorocky.top",)
@@ -5104,7 +5126,7 @@ class LxMusicProvider(MusicProvider):
             LOGGER.warning(
                 "lxmusic: url matches a known dead gateway url=%s, skipped", url[:80],
             )
-            return False
+            return False, None
         try:
             session = self._session()
             async with session.head(url, allow_redirects=True, timeout=8) as resp:
@@ -5116,19 +5138,41 @@ class LxMusicProvider(MusicProvider):
                     or "mpegurl" in ct
                     or "mp2t" in ct
                 )
+                try:
+                    content_length = int(resp.headers.get("Content-Length") or 0) or None
+                except (TypeError, ValueError):
+                    content_length = None
                 if not playable:
                     LOGGER.warning(
                         "lxmusic: url content-type=%s not playable url=%s",
                         ct, url[:80],
                     )
-                return playable
+                return playable, content_length
         except Exception as err:  # noqa: BLE001
             # on a network error treat it as unusable and let other sources try
             LOGGER.warning(
                 "lxmusic: HEAD check error url=%s err=%s, treating as unavailable",
                 url[:80], err,
             )
-            return False
+            return False, None
+
+    @staticmethod
+    def _is_copyright_prompt(
+        url: str, content_length: int | None, expected_seconds: int
+    ) -> bool:
+        """Detect the short spoken copyright notice returned by custom sources.
+
+        A real multi-minute track at even 32 kbps needs roughly 4000 bytes per
+        second. The observed notice is ~76 KB with a /lx/resource/ path, while
+        the advertised track is 2-4 minutes long. Both signals are checked so a
+        renamed CDN path cannot slip through and a very short real track is not
+        rejected just because of its size.
+        """
+        if "/lx/resource/" in (url or "").lower():
+            return True
+        if content_length and expected_seconds > 10:
+            return content_length < expected_seconds * 4000
+        return False
 
     @staticmethod
     def _parse_duration(text: str) -> int:
